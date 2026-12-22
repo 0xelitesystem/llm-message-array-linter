@@ -383,6 +383,7 @@ button.primary { color: #0a0a0a; }
           <li><strong>Orphaned tool_use</strong> - a <code>tool_use</code> id with no matching <code>tool_result</code>.</li>
           <li><strong>Orphaned tool_result</strong> - a <code>tool_use_id</code> that matches no earlier <code>tool_use</code>.</li>
           <li><strong>Partially answered fan-out</strong> - N parallel <code>tool_use</code> blocks, fewer than N results. Each block passes a naive per-block validator; the request still fails.</li>
+          <li><strong>Async calls</strong> - a first result with <code>status: "running"</code> keeps the call open for later results. Flags a result sent after the final one, and two results with no assistant turn between them.</li>
           <li><strong>Misplaced results</strong> - results that are not in the message immediately after their <code>tool_use</code>, or split across several user messages.</li>
           <li><strong>Ordering</strong> - text placed before <code>tool_result</code> in the same user message.</li>
           <li><strong>Thinking blocks</strong> - reconstructed or unsigned <code>thinking</code> / <code>redacted_thinking</code> blocks on the most recent assistant message.</li>
@@ -458,6 +459,13 @@ button.primary { color: #0a0a0a; }
       <p class="stamp">Anthropic, Handle tool calls. Checked <span class="check-date"></span>.</p>
       <blockquote class="quote">"Tool result blocks must immediately follow their corresponding tool use blocks in the message history. You cannot include any messages between the assistant's tool use message and the user's tool result message."</blockquote>
       <p class="f-src">The same page names the error string you get when this is violated: "If you receive an error like <span class="mono">tool_use ids were found without tool_result blocks immediately after</span>, check that your tool results are formatted correctly." <a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls" target="_blank" rel="noopener">Source</a></p>
+    </div>
+
+    <div class="receipt">
+      <h3>The exception: an async call takes more than one result</h3>
+      <p class="stamp">Anthropic, Handle tool calls. Checked 2026-12-22.</p>
+      <blockquote class="quote">"With async tools, this rule applies to a call's first <code>tool_result</code> block. Later blocks for that call go in later messages"</blockquote>
+      <p class="f-src">The async errors page gives the two limits: "Two results for one call have no response from Claude between them" and "A call accepts no more results after its final result." <a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tool-errors" target="_blank" rel="noopener">Source</a></p>
     </div>
 
     <div class="receipt">
@@ -562,6 +570,10 @@ SOURCES.ordering = {
 SOURCES.fanout = {
   label: 'Documented: one tool_result per tool_use, all in the next user message',
   url: 'https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use'
+};
+SOURCES.async = {
+  label: 'Documented: how a tool call takes more than one result',
+  url: 'https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tool-errors'
 };
 SOURCES.split = {
   label: 'Documented: all results together in a single user message',
@@ -713,6 +725,33 @@ function rowHasThinking(row) {
     if (t === 'thinking' || t === 'redacted_thinking') { return true; }
   }
   return false;
+}
+
+/**
+ * An async call: its first result has status "running", so more may follow.
+ * Two limits: nothing after the final result, and an assistant message
+ * between any two results. occ is in array order.
+ */
+function checkLateResults(id, occ, rows, findings) {
+  var k;
+  var m;
+  for (k = 1; k < occ.length; k++) {
+    if (!occ[k - 1].running) {
+      findings.push(makeFinding('error', 'tool_result sent after the call ended', occ[k].messageIndex, occ[k].blockIndex,
+        'The final result for ' + id + ' is at ' + pathOf(occ[k - 1].messageIndex, occ[k - 1].blockIndex) + '. A call accepts no more results after that one. Drop this block.', 'async'));
+      return;
+    }
+    var responded = false;
+    for (m = occ[k - 1].messageIndex + 1; m < occ[k].messageIndex; m++) {
+      if (rows[m].role === 'assistant') { responded = true; break; }
+    }
+    if (!responded) {
+      findings.push(makeFinding('error', 'Two results for one call with no assistant turn between them', occ[k].messageIndex, occ[k].blockIndex,
+        'The earlier result for ' + id + ' is at ' + pathOf(occ[k - 1].messageIndex, occ[k - 1].blockIndex) + '. If that one is the first running result and this one is final, keep only this one. Otherwise send this one after the next assistant response. Consecutive user messages count as one.', 'async'));
+    }
+  }
+  findings.push(makeFinding('info', occ[occ.length - 1].running ? 'Async tool call still running' : 'Async tool call', occ[0].messageIndex, occ[0].blockIndex,
+    'The first result for ' + id + ' has status "running". The request also needs the wait tool declared in "tools", which this linter does not check.', 'async'));
 }
 
 /**
@@ -869,7 +908,11 @@ function analyzeTranscript(messages) {
             'A tool_result must name the tool_use id it answers.', 'immediate'));
         } else {
           if (!hasOwn(toolResultsById, refId)) { toolResultsById[refId] = []; }
-          toolResultsById[refId].push({ messageIndex: i, blockIndex: j, id: refId });
+          toolResultsById[refId].push({ messageIndex: i, blockIndex: j, id: refId, running: blk.raw.status === 'running' });
+          if (blk.raw.status !== undefined && ['running', 'completed', 'failed'].indexOf(blk.raw.status) === -1) {
+            findings.push(makeFinding('error', 'tool_result status is not running, completed or failed', i, j,
+              'The API accepts only those three values. A block with no status is a final result.', 'async'));
+          }
         }
         lastResult = j;
       } else if (firstNonResult === -1) {
@@ -890,9 +933,11 @@ function analyzeTranscript(messages) {
   var rid;
   for (rid in toolResultsById) {
     var occ = toolResultsById[rid];
-    if (occ.length > 1) {
+    if (occ.length > 1 && !occ[0].running) {
       findings.push(makeFinding('error', 'Duplicate tool_result for one tool_use', occ[1].messageIndex, occ[1].blockIndex,
-        'The id ' + rid + ' is answered ' + occ.length + ' times. Exactly one tool_result per tool_use.', 'fanout'));
+        'The id ' + rid + ' is answered ' + occ.length + ' times and its first result is final. A call takes a second result only when its first one has status "running".', 'fanout'));
+    } else if (occ[0].running) {
+      checkLateResults(rid, occ, rows, findings);
     }
     if (!hasOwn(toolUseById, rid)) {
       findings.push(makeFinding('error', 'Orphaned tool_result: no matching tool_use', occ[0].messageIndex, occ[0].blockIndex,
